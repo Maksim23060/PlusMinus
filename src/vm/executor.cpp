@@ -11,7 +11,8 @@
 #include <vector>
 
 double VM::executeThread(const std::vector<Command>& program, size_t startIp,
-    std::vector<Frame> initialFrames, bool stopOnEmptyReturn)
+    std::vector<Frame> initialFrames, bool stopOnEmptyReturn,
+    std::shared_ptr<std::atomic<uint64_t>> opsCounter)
 {
     std::vector<Value> stack;
     std::vector<Frame> localStack = std::move(initialFrames);
@@ -34,6 +35,9 @@ double VM::executeThread(const std::vector<Command>& program, size_t startIp,
         };
 
     while (ip < program.size()) {
+        if (opsCounter) {
+            opsCounter->fetch_add(1, std::memory_order_relaxed);
+        }
         const Command& c = program[ip];
         switch (c.op) {
         case OpCode::PushConst:
@@ -250,14 +254,16 @@ double VM::executeThread(const std::vector<Command>& program, size_t startIp,
                 if (stack.empty()) throw std::runtime_error("Stack underflow in go");
                 args[i] = stack.back(); stack.pop_back();
             }
+
             auto it = functions.find(c.name);
             if (it == functions.end()) {
                 for (auto& a : args) (void)a;
                 break;
             }
             const FuncInfo& fi = it->second;
+
             Frame frame;
-            frame.returnIp = program.size(); // фиктивный: не используется в потоке
+            frame.returnIp = program.size();
             for (size_t i = 0; i < fi.params.size(); ++i)
                 frame.locals[fi.params[i]] = (i < args.size() ? args[i] : Value(0.0));
 
@@ -265,18 +271,37 @@ double VM::executeThread(const std::vector<Command>& program, size_t startIp,
             initialStack.push_back(std::move(frame));
             size_t startBody = fi.bodyStart;
 
-            // Реальный поток!
-            std::lock_guard<std::mutex> lock(threadsMutex);
-            threads.emplace_back(
-                [this, prog = &program, startBody, initialStack = std::move(initialStack)]() mutable {
-                    try {
-                        this->executeThread(*prog, startBody, std::move(initialStack), true);
-                    }
-                    catch (const std::exception& e) {
-                        std::lock_guard<std::mutex> lk(this->outputMutex);
-                        this->output += std::string("[thread error] ") + e.what() + "\n";
-                    }
-                });
+            // --- ЛОГИКА ИМЕН ---
+            std::string threadName = c.threadName; // Берем имя из команды (go p1 worker)
+            if (threadName.empty()) {
+                // Если пользователь не задал имя, генерируем p1, p2...
+                int num = nextThreadNum.fetch_add(1);
+                threadName = "p" + std::to_string(num);
+            }
+
+            // Создаем счетчик и СРАЗУ регистрируем его по строковому имени
+            auto counter = std::make_shared<std::atomic<uint64_t>>(0);
+            {
+                std::lock_guard<std::mutex> opsLock(this->opsMutex);
+                this->threadOps[threadName] = counter;
+            }
+
+            // Запускаем поток
+            {
+                std::lock_guard<std::mutex> lock(threadsMutex);
+                threads.emplace_back(
+                    [this, prog = &program, startBody, initialStack = std::move(initialStack), counter]() mutable {
+                        // Внутри потока больше НЕ НУЖНО трогать threadOps! 
+                        // Счетчик уже привязан к имени. Просто запускаем выполнение.
+                        try {
+                            this->executeThread(*prog, startBody, std::move(initialStack), true, counter);
+                        }
+                        catch (const std::exception& e) {
+                            std::lock_guard<std::mutex> lk(this->outputMutex);
+                            this->output += std::string("[thread error] ") + e.what() + "\n";
+                        }
+                    });
+            }
             break;
         }
 

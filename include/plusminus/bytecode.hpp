@@ -19,6 +19,7 @@ struct Command {
     double num = 0.0;
     std::string name;
     std::string str;
+    std::string threadName;
     bool isStr = false;
     int argc = 0;
     int target = -1;

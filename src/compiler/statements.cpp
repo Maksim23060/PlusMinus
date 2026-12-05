@@ -2,6 +2,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <cctype> // Добавлено для std::isalpha
 
 void Compiler::parseProgram() {
     while (true) {
@@ -66,7 +67,22 @@ void Compiler::parseStatement() {
 
     if (checkKeyword("go")) {
         consumeKeyword("go"); skipWs();
-        std::string name = parseIdentifier();
+
+        // Читаем первое слово
+        std::string firstIdentifier = parseIdentifier();
+        skipWs();
+
+        std::string threadName = "";
+        std::string funcName = firstIdentifier;
+
+        // Если следующий символ - это буква или подчеркивание, 
+        // значит, мы наткнулись на второе имя (синтаксис go threadName funcName)
+        if (std::isalpha(static_cast<unsigned char>(peek())) || peek() == '_') {
+            threadName = firstIdentifier;
+            funcName = parseIdentifier();
+            skipWs();
+        }
+
         expect('(');
         int argc = 0; skipWs();
         if (peek() != ')') {
@@ -75,8 +91,14 @@ void Compiler::parseStatement() {
         }
         expect(')'); skipWs();
         if (peek() == ';') advance();
-        Command c; c.op = OpCode::GoCall; c.name = name; c.argc = argc;
-        emit(c); return;
+
+        Command c;
+        c.op = OpCode::GoCall;
+        c.name = funcName;       // Имя функции
+        c.threadName = threadName; // Имя потока (если задано)
+        c.argc = argc;
+        emit(c);
+        return;
     }
 
     if (checkKeyword("sync")) {
